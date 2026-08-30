@@ -66,12 +66,18 @@ import sys
 import time
 import traceback
 
+from hermes_tools import BUILTIN_HELPERS
+
 KDIR = os.environ["HERMES_KERNEL_DIR"]
 CELLS = os.path.join(KDIR, "cells")
 CAPTURE_LIMIT = {capture_limit}
 IDLE_EXIT_SECONDS = {idle_exit}
 
-GLOBALS = {{"__name__": "__main__", "__builtins__": __builtins__}}
+GLOBALS = {{
+    "__name__": "__main__",
+    "__builtins__": __builtins__,
+    **BUILTIN_HELPERS,
+}}
 
 
 def _bounded(text):

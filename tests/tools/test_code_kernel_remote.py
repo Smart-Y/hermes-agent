@@ -10,19 +10,24 @@ state_lost/state_reset reporting, fail-open, and owner isolation.
 """
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from tools.code_kernel_remote import (
     _REMOTE_KERNELS,
+    REMOTE_KERNEL_RUNNER_SOURCE,
     RemoteKernel,
     execute_in_remote_kernel,
     shutdown_all_remote_kernels,
     shutdown_remote_kernels_for_owner,
 )
+from tools.code_execution_tool import generate_hermes_tools_module
 
 
 class ScriptedEnv:
@@ -80,6 +85,57 @@ def _run(env, code="print(1)", *, task="t1", reset=False, timeout=10):
         sandbox_tools=frozenset({"read_file"}), timeout=timeout,
         max_tool_calls=5, reset=reset,
     )
+
+
+class TestRemoteRunnerBehavior(unittest.TestCase):
+    def test_advertised_helpers_are_available_without_imports(self):
+        with tempfile.TemporaryDirectory() as raw_kernel_dir:
+            kernel_dir = Path(raw_kernel_dir)
+            cells_dir = kernel_dir / "cells"
+            cells_dir.mkdir()
+            (kernel_dir / "hermes_tools.py").write_text(
+                generate_hermes_tools_module([], transport="file"),
+                encoding="utf-8",
+            )
+            (kernel_dir / "kernel_runner.py").write_text(
+                REMOTE_KERNEL_RUNNER_SOURCE.format(
+                    capture_limit=10_000,
+                    idle_exit=0,
+                ),
+                encoding="utf-8",
+            )
+            request = {
+                "id": "000001",
+                "code": (
+                    'print(shell_quote("two words"))\n'
+                    'print(json_parse(\'{"answer": 42}\')["answer"])\n'
+                    'print(retry(lambda: "retried", delay=0))\n'
+                ),
+            }
+            (cells_dir / "cell_req_000001.json").write_text(
+                json.dumps(request),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HERMES_KERNEL_DIR"] = raw_kernel_dir
+            env["PYTHONPATH"] = raw_kernel_dir
+
+            completed = subprocess.run(
+                [sys.executable, "kernel_runner.py"],
+                cwd=raw_kernel_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            result = json.loads(
+                (cells_dir / "cell_res_000001.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(result["status"], "ok", result)
+            self.assertEqual(result["stdout"], "'two words'\n42\nretried\n")
 
 
 class RemoteKernelBase(unittest.TestCase):
@@ -231,8 +287,8 @@ class TestDispatchIntegration(unittest.TestCase):
 
         env = ScriptedEnv([
             ("command -v python3", lambda c: {"output": "OK\n", "returncode": 0}),
-            ("python3 script.py", lambda c: {"output": "per-call ran\n",
-                                             "returncode": 0}),
+            ("script.py", lambda c: {"output": "per-call ran\n",
+                                     "returncode": 0}),
         ])
         with patch("tools.code_execution_tool._load_config",
                    return_value={"timeout": 30, "max_tool_calls": 5}), \

@@ -80,14 +80,20 @@ import os
 import sys
 import traceback
 
+from hermes_tools import BUILTIN_HELPERS
+
 _SENTINEL = os.environ["HERMES_KERNEL_SENTINEL"]
 _CAPTURE_LIMIT = {capture_limit}
 _SPILL_DIR = os.environ.get("HERMES_KERNEL_SPILL_DIR", "")
 _SPILL_CAP = {spill_cap}
 
 # The persistent cell namespace. `__name__` is `__main__` so scripts behave
-# like the per-call path; builtins resolve normally through exec.
-GLOBALS = {{"__name__": "__main__", "__builtins__": __builtins__}}
+# like the per-call path; advertised convenience helpers are directly usable.
+GLOBALS = {{
+    "__name__": "__main__",
+    "__builtins__": __builtins__,
+    **BUILTIN_HELPERS,
+}}
 
 _real_stdout = sys.stdout
 

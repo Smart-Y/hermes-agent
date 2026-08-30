@@ -83,6 +83,17 @@ class TestKernelModeResolution(unittest.TestCase):
 
 
 class TestSessionStatePersistence(unittest.TestCase):
+    def test_advertised_helpers_are_available_without_imports(self):
+        code = """
+print(shell_quote("two words"))
+print(json_parse('{"answer": 42}')["answer"])
+print(retry(lambda: "retried", delay=0))
+"""
+        with _kernel_config():
+            result = _run(code)
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["output"], "'two words'\n42\nretried\n")
+
     def test_state_persists_across_cells(self):
         with _kernel_config():
             first = _run("x = 41")

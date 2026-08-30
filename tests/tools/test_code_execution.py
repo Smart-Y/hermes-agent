@@ -160,6 +160,7 @@ class TestHermesToolsGeneration(unittest.TestCase):
 
 
 class TestExecuteCodeRemoteTempDir(unittest.TestCase):
+    @pytest.mark.linux_only
     def test_generated_remote_module_injects_helpers_without_breaking_explicit_imports(self):
         """Run the file-transport module and untouched user source for real."""
         class LocalRemoteEnv:
@@ -183,7 +184,8 @@ class TestExecuteCodeRemoteTempDir(unittest.TestCase):
                     "returncode": completed.returncode,
                 }
 
-        code = """from hermes_tools import json_parse as imported_json_parse
+        code = """import sys
+from hermes_tools import json_parse as imported_json_parse
 attempts = 0
 
 def flaky():
@@ -197,6 +199,7 @@ assert imported_json_parse('{"explicit": true}')["explicit"] is True
 assert json_parse('{"direct": true}')["direct"] is True
 assert shell_quote("a b") == "'a b'"
 assert retry(flaky, max_attempts=2, delay=0) == "retried"
+assert sys.argv == ["script.py"], sys.argv
 assert "runpy" not in globals()
 assert "hermes_tools" not in globals()
 print("remote helpers ok", attempts)
@@ -210,6 +213,9 @@ print("remote helpers ok", attempts)
             ), patch(
                 "tools.code_execution_tool._get_or_create_env",
                 return_value=(env, "ssh"),
+            ), patch(
+                "tools.code_kernel_remote.execute_in_remote_kernel",
+                return_value=None,
             ), patch(
                 "tools.code_execution_tool.threading.Thread",
                 return_value=fake_thread,
@@ -231,7 +237,7 @@ print("remote helpers ok", attempts)
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
                     return {"output": "OK\n"}
-                if "runpy.run_path" in command:
+                if "script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": ""}
 
@@ -253,7 +259,7 @@ print("remote helpers ok", attempts)
         # rather than pinning positions.
         mkdir_cmd = next(cmd for cmd, _, _ in env.commands
                          if "mkdir -p" in cmd and "hermes_exec_" in cmd)
-        run_cmd = next(cmd for cmd, _, _ in env.commands if "runpy.run_path" in cmd)
+        run_cmd = next(cmd for cmd, _, _ in env.commands if "script.py" in cmd)
         cleanup_cmd = next(cmd for cmd, _, _ in env.commands
                            if "rm -rf" in cmd and "hermes_exec_" in cmd)
         self.assertIn("mkdir -p /data/data/com.termux/files/usr/tmp/hermes_exec_", mkdir_cmd)
@@ -274,7 +280,7 @@ print("remote helpers ok", attempts)
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
                     return {"output": "OK\n"}
-                if "runpy.run_path" in command:
+                if "script.py" in command:
                     return {"output": "hello\n", "returncode": 0}
                 return {"output": ""}
 
@@ -294,13 +300,77 @@ print("remote helpers ok", attempts)
             result = json.loads(_execute_remote("print('hello')", "task-1", ["terminal"]))
 
         self.assertEqual(result["status"], "success")
-        run_cmd = next(cmd for cmd, _, _ in env.commands if "runpy.run_path" in cmd)
+        run_cmd = next(cmd for cmd, _, _ in env.commands if "script.py" in cmd)
         # The TZ value must be shell-quoted — it should NOT contain unescaped semicolons
         self.assertNotIn("TZ=US/Eastern; echo PWNED", run_cmd,
                          "TZ value with shell metacharacters must not appear unquoted")
         # shlex.quote wraps values containing special characters in single quotes
         self.assertIn("TZ='US/Eastern; echo PWNED'", run_cmd,
                       "TZ value must be wrapped in single quotes by shlex.quote()")
+
+
+class TestExecuteCodePerCallHelpers(unittest.TestCase):
+    """Cross-platform helper contracts for the per-call fallback."""
+
+    def _run(self, code):
+        with patch("model_tools.handle_function_call",
+                   side_effect=_mock_handle_function_call):
+            result = execute_code(
+                code=code,
+                task_id="test-per-call-helpers",
+                enabled_tools=list(SANDBOX_ALLOWED_TOOLS),
+            )
+        return json.loads(result)
+
+    def test_helpers_are_available_without_import_alongside_explicit_tool_import(self):
+        """Per-call helpers live in user globals; tools remain importable."""
+        code = """import sys
+from hermes_tools import terminal
+attempts = 0
+
+def flaky():
+    global attempts
+    attempts += 1
+    if attempts == 1:
+        raise RuntimeError("retry me")
+    return "retried"
+
+parsed = json_parse('\\ufeff{"value": "ok"}')
+quoted = shell_quote("a b")
+result = retry(flaky, max_attempts=2, delay=0)
+assert sys.argv[0] == __file__, (sys.argv[0], __file__)
+assert "runpy" not in globals()
+assert "hermes_tools" not in globals()
+tool_result = terminal("echo explicit-import")
+print(parsed["value"], quoted, result, attempts)
+print(tool_result["output"])
+"""
+        with patch("tools.code_execution_tool._get_kernel_mode",
+                   return_value="per-call"):
+            result = self._run(code)
+        self.assertEqual(result["status"], "success", msg=result)
+        self.assertIn("ok 'a b' retried 2", result["output"])
+        self.assertIn("mock output for: echo explicit-import", result["output"])
+
+    def test_helpers_ignore_project_module_shadowing(self):
+        """The generated module wins over a project-local hermes_tools.py."""
+        with tempfile.TemporaryDirectory() as project_dir:
+            project_module = os.path.join(project_dir, "hermes_tools.py")
+            with open(project_module, "w", encoding="utf-8") as f:
+                f.write('raise RuntimeError("project module was imported")\n')
+
+            with patch("tools.code_execution_tool._get_kernel_mode",
+                       return_value="per-call"), patch(
+                "tools.code_execution_tool._get_execution_mode",
+                return_value="project",
+            ), patch(
+                "tools.code_execution_tool._resolve_child_cwd",
+                return_value=project_dir,
+            ):
+                result = self._run('print(shell_quote("two words"))')
+
+        self.assertEqual(result["status"], "success", result)
+        self.assertEqual(result["output"], "'two words'\n")
 
 
 @unittest.skipIf(sys.platform == "win32", "UDS not available on Windows")
@@ -428,34 +498,6 @@ raise RuntimeError("deliberate crash")
         self.assertIn("before error", result["output"])
         self.assertIn("RuntimeError", result.get("error", "") + result.get("output", ""))
 
-
-    def test_helpers_are_available_without_import_alongside_explicit_tool_import(self):
-        """Documented helpers live in user globals; tools remain importable."""
-        code = """import sys
-from hermes_tools import terminal
-attempts = 0
-
-def flaky():
-    global attempts
-    attempts += 1
-    if attempts == 1:
-        raise RuntimeError("retry me")
-    return "retried"
-
-parsed = json_parse('\\ufeff{"value": "ok"}')
-quoted = shell_quote("a b")
-result = retry(flaky, max_attempts=2, delay=0)
-assert len(sys.argv) == 1, sys.argv
-assert "runpy" not in globals()
-assert "hermes_tools" not in globals()
-tool_result = terminal("echo explicit-import")
-print(parsed["value"], quoted, result, attempts)
-print(tool_result["output"])
-"""
-        result = self._run(code)
-        self.assertEqual(result["status"], "success", msg=result)
-        self.assertIn("ok 'a b' retried 2", result["output"])
-        self.assertIn("mock output for: echo explicit-import", result["output"])
 
     def test_shell_quote_helper(self):
         """shell_quote properly escapes dangerous characters."""
@@ -880,7 +922,7 @@ class TestHeadTailTruncation(unittest.TestCase):
                 self.commands.append((command, cwd, timeout))
                 if "command -v python3" in command:
                     return {"output": "OK\n"}
-                if "runpy.run_path" in command:
+                if "script.py" in command:
                     return {"output": "HEAD\n" + ("x" * 80_000) + "\nTAIL\n", "returncode": 0}
                 return {"output": ""}
 

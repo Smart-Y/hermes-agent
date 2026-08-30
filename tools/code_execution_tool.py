@@ -426,6 +426,9 @@ _TOOL_STUBS = {
     ),
 }
 
+_BUILTIN_HELPER_NAMES = ("json_parse", "shell_quote", "retry")
+_BUILTIN_HELPER_PATTERN = "|".join(map(re.escape, _BUILTIN_HELPER_NAMES))
+
 
 def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]:
     """Map well-known sandbox script failures to one actionable recovery hint.
@@ -447,8 +450,7 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
         if m:
             missing = m.group(1)
             available = sorted(SANDBOX_ALLOWED_TOOLS & set(enabled_tools or SANDBOX_ALLOWED_TOOLS))
-            builtin = {"json_parse", "shell_quote", "retry"}
-            if missing in builtin:
+            if missing in _BUILTIN_HELPER_NAMES:
                 return (
                     f"{missing} is a BUILT-IN helper in the sandbox — no import "
                     f"needed. Remove it from the import line and call {missing}(...) directly."
@@ -458,7 +460,10 @@ def _sandbox_failure_hint(stderr_text: str, enabled_tools=None) -> Optional[str]
                 f"Importable tools here: {', '.join(available)}. For anything "
                 "else, use the normal tool call instead of execute_code."
             )
-        m = re.search(r"NameError: name '(json_parse|shell_quote|retry)' is not defined", window)
+        m = re.search(
+            rf"NameError: name '({_BUILTIN_HELPER_PATTERN})' is not defined",
+            window,
+        )
         if m:
             return (
                 f"{m.group(1)} is built into the generated sandbox module — "
@@ -558,19 +563,24 @@ def retry(fn, max_attempts=3, delay=2):
                 time.sleep(delay * (2 ** attempt))
     raise last_err
 
-'''
+''' + (
+    "BUILTIN_HELPERS = {\n"
+    + "".join(f"    {name!r}: {name},\n" for name in _BUILTIN_HELPER_NAMES)
+    + "}\n\n"
+)
 
-# Execute the user's untouched source with only the three documented helpers
-# added to its module globals.  ``runpy`` compiles script.py directly, so
-# traceback line numbers continue to match the source the user submitted.
-# Keeping this bootstrap outside script.py also avoids exposing its imports in
-# user globals; explicit ``from hermes_tools import ...`` imports still work.
+# Execute untouched user source with the generated helper registry. Put the
+# staging directory first so a project-local hermes_tools.py cannot shadow it.
+# runpy preserves source tracebacks, __main__, __file__, argv, and sibling
+# imports without leaking bootstrap names into user globals.
 _USER_SCRIPT_RUNNER = (
-    "import runpy,sys;"
-    "from hermes_tools import json_parse,shell_quote,retry;"
-    "path=sys.argv.pop(1);sys.argv[0]=path;"
-    "runpy.run_path(path,run_name='__main__',init_globals={"
-    "'json_parse':json_parse,'shell_quote':shell_quote,'retry':retry})"
+    "import os, runpy, sys\n"
+    "script_arg = sys.argv[1]\n"
+    "path = os.path.abspath(script_arg)\n"
+    "sys.argv = [script_arg] + sys.argv[2:]\n"
+    "sys.path.insert(0, os.path.dirname(path))\n"
+    "from hermes_tools import BUILTIN_HELPERS\n"
+    "runpy.run_path(script_arg, run_name='__main__', init_globals=BUILTIN_HELPERS)\n"
 )
 
 
